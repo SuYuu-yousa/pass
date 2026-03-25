@@ -1,0 +1,7 @@
+{
+    "_description": "Ablation: ACAC + random goal assignment (no SMC reasoning)",
+    "smc_enabled": false,
+    "n_goal_types": 10,
+    "goal_source": "random",
+    "smc_strategy": "none"
+}

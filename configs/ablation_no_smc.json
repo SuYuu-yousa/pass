@@ -1,0 +1,7 @@
+{
+    "_description": "Ablation: pure ACAC baseline, no SMC, no goal conditioning",
+    "smc_enabled": false,
+    "n_goal_types": 0,
+    "goal_source": "none",
+    "smc_strategy": "none"
+}

@@ -1,0 +1,14 @@
+{
+    "_description": "Ablation: SMC with single iteration (no Verify/Refine loop)",
+    "smc_enabled": true,
+    "n_goal_types": 10,
+    "goal_source": "smc",
+    "smc_strategy": "rule_based",
+    "smc_max_iterations": 1,
+    "smc_trigger_mode": "episode_start",
+    "smc_warmup_episodes": 50,
+    "lambda_llm_init": 0.1,
+    "lambda_llm_min": 0.02,
+    "lambda_llm_decay_steps": 10000,
+    "vs_replan_threshold": 3
+}
