@@ -1,26 +1,21 @@
 """
-PASS_ACAC: Main algorithm class for PASS framework.
+PASS_ACAC v3: Subtask-hint augmented ACAC.
 
-Inherits from ACAC's AgentCentricActorCritic. Key extensions:
-- Initializes SMC modules (GoalSpace, LLMClient, StateTextualizer, SMC, VSMonitor)
-- Replaces parent's 32-dim components with 42-dim PASS versions
-- Integrates SMC lambda decay, warmup checking, and VS diagnostics into learn()
-
-Critical initialization order:
-1. Extract SMC params
-2. super().__init__() — creates base 32-dim components
-3. Initialize SMC modules
-4. Replace components: Memory → Controller → Learner → EnvsRunner
-5. Bind critic_net to SMC
+Simplified from v2:
+- No GoalSpace, no SMC, no VSMonitor, no LLMClient
+- No reward shaping, no lambda_llm, no pseudo-termination GAE
+- SubtaskPlanner generates subtask sequences, hints encoded in obs
+- Standard 12-field transitions, standard GAE
 """
 
 import time
 import os
-import json
 import numpy as np
 
 from acac.acac_marl.algs.acac import AgentCentricActorCritic
-from acac.acac_marl.cores.acac.utils import Linear_Decay, save_train_data, save_test_data, save_policies
+from acac.acac_marl.cores.acac.utils import (
+    Linear_Decay, save_train_data, save_test_data, save_policies
+)
 from acac.acac_marl.misc.wandb_utils import log_stat_wandb
 from acac.acac_marl.misc.logger import logger
 
@@ -35,47 +30,28 @@ PASSMAC = _pass_controller.PASSMAC
 PASSLearner = _pass_learner.PASSLearner
 PASSEnvsRunner = _pass_runner.PASSEnvsRunner
 
-from pass_marl.goal.goal_space import GoalSpace
-from pass_marl.smc.smc import SemanticMetaController
-from pass_marl.smc.llm_client import LLMClient
-from pass_marl.smc.state_text import StateTextualizer
-from pass_marl.monitor.vs_monitor import ValueShieldingMonitor
+from pass_marl.smc.subtask_planner import SubtaskPlanner
 
 
 class PASS_ACAC(AgentCentricActorCritic):
-    """PASS framework main algorithm, extending ACAC with SMC integration."""
+    """PASS v3: ACAC + SubtaskPlanner subtask hints in obs."""
 
     def __init__(self, env, **kwargs):
-        # ---- 1. Extract PASS-specific params before super().__init__ ----
-        self.smc_enabled = kwargs.pop('smc_enabled', True)
-        self.n_goal_types = kwargs.pop('n_goal_types', 10)
-        goal_config = kwargs.pop('goal_config', None)
-        goal_source = kwargs.pop('goal_source', 'smc')
+        # ---- 1. Extract PASS-specific params ----
+        self.subtask_enabled = kwargs.pop('subtask_enabled', True)
+        task_name = kwargs.pop('task_name', '')
 
-        # Collect SMC/LLM/VS params
-        smc_max_iterations = kwargs.pop('smc_max_iterations', 3)
-        smc_v_threshold = kwargs.pop('smc_v_threshold', 0.0)
-        smc_warmup_episodes = kwargs.pop('smc_warmup_episodes', 50)
-        smc_warmup_critic_loss_threshold = kwargs.pop('smc_warmup_critic_loss_threshold', None)
-        smc_trigger_mode = kwargs.pop('smc_trigger_mode', 'episode_start+periodic')
-        smc_periodic_steps = kwargs.pop('smc_periodic_steps', 30)
-        smc_strategy = kwargs.pop('smc_strategy', 'rule_based')
-        lambda_llm_init = kwargs.pop('lambda_llm_init', 0.1)
-        lambda_llm_min = kwargs.pop('lambda_llm_min', 0.02)
-        lambda_llm_decay_steps = kwargs.pop('lambda_llm_decay_steps', 10000)
-        vs_replan_threshold = kwargs.pop('vs_replan_threshold', 3)
-        llm_api_base = kwargs.pop('llm_api_base', None)
-        llm_model_name = kwargs.pop('llm_model_name', None)
-        llm_api_key = kwargs.pop('llm_api_key', None)
-        llm_temperature = kwargs.pop('llm_temperature', 0.7)
+        # Pop legacy v2 params so they don't reach parent __init__
+        for _k in ('smc_enabled', 'n_goal_types', 'goal_config', 'goal_source',
+                    'smc_max_iterations', 'smc_v_threshold', 'smc_warmup_episodes',
+                    'smc_warmup_critic_loss_threshold', 'smc_trigger_mode',
+                    'smc_periodic_steps', 'smc_strategy', 'lambda_llm_init',
+                    'lambda_llm_min', 'lambda_llm_decay_steps',
+                    'vs_replan_threshold', 'llm_api_base', 'llm_model_name',
+                    'llm_api_key', 'llm_temperature'):
+            kwargs.pop(_k, None)
 
-        # Store for later use
-        self._goal_source = goal_source
-        self._smc_trigger_mode = smc_trigger_mode
-        self._smc_periodic_steps = smc_periodic_steps
-
-        # ---- 2. Call parent __init__ (creates 32-dim components) ----
-        # Store params we need to re-pass when rebuilding components
+        # Store params needed for rebuilding components
         self._obs_last_action = kwargs.get('obs_last_action', False)
         self._gamma = kwargs.get('gamma', 0.99)
         self._seed = kwargs.get('seed', 0)
@@ -85,14 +61,7 @@ class PASS_ACAC(AgentCentricActorCritic):
         self._env_terminate_step = kwargs.get('env_terminate_step', 200)
         self._n_env = kwargs.get('n_env', 1)
 
-        # ---- Enforce share_encoder constraints (same as ACAC main) ----
-        # When share_encoder=True, actor and critic share the same GRUEncoder.
-        # The encoder's fc1 input dim is determined at creation time by
-        # time_emb_actor. If critic uses time_emb, it concatenates time
-        # embedding to the input before calling the shared encoder, so the
-        # encoder must have been created with matching input dim.
-        # Also, shared encoder requires matching mlp_layer_size[0] and
-        # rnn_layer_size between actor and critic.
+        # ---- Enforce share_encoder constraints ----
         if kwargs.get('share_encoder', False):
             a_mlp = kwargs.get('a_mlp_layer_size', [64, 64])
             c_mlp = kwargs.get('c_mlp_layer_size', [128, 64])
@@ -106,80 +75,42 @@ class PASS_ACAC(AgentCentricActorCritic):
         if kwargs.get('time_emb_actor', False):
             kwargs['time_emb'] = True
 
+        # ---- 2. Call parent __init__ (creates 32-dim components) ----
         super().__init__(env, **kwargs)
 
-        # ---- 3. Initialize SMC modules ----
-        if self.smc_enabled:
-            self.goal_space = GoalSpace(config_path=goal_config)
-            # Override n_goal_types from goal_space if not explicitly set
-            if self.n_goal_types != self.goal_space.n_types:
-                self.n_goal_types = self.goal_space.n_types
+        # ---- 3. Initialize SubtaskPlanner ----
+        if not task_name:
+            task_name = (getattr(env, 'task', None) or
+                         getattr(getattr(env, 'env', None), 'task', ''))
+            if isinstance(task_name, int):
+                # task is an int index, try to get the task name string
+                task_name = str(task_name)
 
-            llm_client = None
-            state_textualizer = None
-            _task_name = (getattr(env, 'task', None) or
-                          getattr(getattr(env, 'env', None), 'task', ''))
-            if smc_strategy in ('llm', 'mock_llm'):
-                llm_client = LLMClient(
-                    api_base=llm_api_base or 'https://api.openai.com/v1',
-                    model_name=llm_model_name or 'gpt-4',
-                    api_key=llm_api_key,
-                    temperature=llm_temperature,
-                    mock_mode=(smc_strategy == 'mock_llm'),
-                    task_name=_task_name,
-                )
-                state_textualizer = StateTextualizer(
-                    task_name=_task_name,
-                    map_type=getattr(env, 'map_type', 'unknown'),
-                    max_steps=self._env_terminate_step,
-                )
-            # For mock_llm, use "llm" strategy in SMC so it goes through
-            # the full Agentic Loop (Perceive→Reason→Verify→Refine)
-            _smc_strategy = 'llm' if smc_strategy == 'mock_llm' else smc_strategy
+        self.subtask_planner = None
+        # n_subtask_dims = n_agent (one hint per agent) + 1 (progress)
+        self.n_subtask_dims = env.n_agent + 1 if self.subtask_enabled else 0
 
-            self.smc = SemanticMetaController(
-                goal_space=self.goal_space,
-                llm_client=llm_client,
-                state_textualizer=state_textualizer,
-                critic_net=None,  # bound after PASSLearner creation
-                n_goal_types=self.n_goal_types,
-                max_iterations=smc_max_iterations,
-                v_threshold=smc_v_threshold,
-                warmup_episodes=smc_warmup_episodes,
-                warmup_critic_loss_threshold=smc_warmup_critic_loss_threshold,
-                lambda_llm_init=lambda_llm_init,
-                lambda_llm_min=lambda_llm_min,
-                lambda_llm_decay_steps=lambda_llm_decay_steps,
-                strategy=_smc_strategy,
-                trigger_on_episode_start='episode_start' in smc_trigger_mode,
-                periodic_steps=smc_periodic_steps,
-                task_name=_task_name,
+        if self.subtask_enabled:
+            self.subtask_planner = SubtaskPlanner(
+                task_name=task_name,
+                n_action=env.n_action[0],
             )
-            self.vs_monitor = ValueShieldingMonitor(
-                n_agent=env.n_agent,
-                replan_threshold=vs_replan_threshold,
-            )
-        else:
-            self.goal_space = None
-            self.smc = None
-            self.vs_monitor = None
 
-        # ---- 4. Replace parent's 32-dim components with PASS 42-dim versions ----
-        if self.n_goal_types > 0:
-            obs_size_with_goal = [d + self.n_goal_types for d in env.obs_size]
+        # ---- 4. Replace components with augmented obs dims ----
+        if self.n_subtask_dims > 0:
+            obs_size_aug = [d + self.n_subtask_dims for d in env.obs_size]
 
-            # 4a. Replace Memory
+            # 4a. Memory
             self.memory = PASSMemory(
-                obs_size_with_goal, env.n_action,
+                obs_size_aug, env.n_action,
                 self._obs_last_action,
                 size=self._train_freq,
-                n_goal_types=self.n_goal_types,
             )
 
-            # 4b. Replace Controller (PASSMAC)
+            # 4b. Controller
             self.controller = PASSMAC(
                 env, self._obs_last_action,
-                n_goal_types=self.n_goal_types,
+                n_subtask_dims=self.n_subtask_dims,
                 a_mlp_layer_size=self.controller.a_mlp_layer_size,
                 a_rnn_layer_size=self.controller.a_rnn_layer_size,
                 c_mlp_layer_size=self.controller.c_mlp_layer_size,
@@ -201,12 +132,11 @@ class PASS_ACAC(AgentCentricActorCritic):
                 duplicate=self.duplicate,
             )
 
-            # 4c. Replace Learner (PASSLearner)
+            # 4c. Learner
             self.learner = PASSLearner(
                 env, self.controller, self.memory, self._gamma,
                 self._obs_last_action,
-                n_goal_types=self.n_goal_types,
-                vs_monitor=self.vs_monitor,
+                n_subtask_dims=self.n_subtask_dims,
                 a_lr=self.learner.a_lr,
                 c_lr=self.learner.c_lr,
                 c_mlp_layer_size=self.learner.c_mlp_layer_size,
@@ -226,42 +156,25 @@ class PASS_ACAC(AgentCentricActorCritic):
                 vf_coef=self.learner.vf_coef,
             )
 
-            # 4d. Close old EnvsRunner's worker processes, then replace
+            # 4d. EnvsRunner
             self.envs_runner.close()
             self.envs_runner = PASSEnvsRunner(
                 env, self._n_env, self.controller, self.memory,
                 self._env_terminate_step, self._gamma, self._seed,
                 self._obs_last_action, self._trace_len, self._parallel,
-                smc=self.smc,
-                goal_space=self.goal_space,
-                n_goal_types=self.n_goal_types,
-                smc_trigger_mode=self._smc_trigger_mode,
-                smc_periodic_steps=self._smc_periodic_steps,
-                goal_source=self._goal_source,
+                subtask_planner=self.subtask_planner,
             )
 
-            # 4e. Bind critic_net to SMC (delayed binding)
-            if self.smc is not None:
-                self.smc.critic_net = self.learner.joint_critic_net
-
-        # Override save/load functions for PASS
+        # Override save/load
         self.save_fn = self._save_checkpoint
         self.load_fn = self._load_checkpoint
 
-        print('PASS_ACAC initialized =========================================================')
-        print(f'  smc_enabled={self.smc_enabled}, n_goal_types={self.n_goal_types}')
-        print(f'  goal_source={self._goal_source}, strategy={smc_strategy}')
+        print('PASS_ACAC v3 initialized ======================================================')
+        print(f'  subtask_enabled={self.subtask_enabled}, '
+              f'n_subtask_dims={self.n_subtask_dims}')
 
     def learn(self):
-        """
-        Training loop extending ACAC's learn() with SMC integration.
-
-        After each learner.train():
-        - Update lambda_llm decay
-        - Check warmup status
-        - Collect VS diagnostics
-        - Check replan signals
-        """
+        """Training loop — same as base ACAC, no SMC integration needed."""
         epi_count = 0
         if self.resume:
             epi_count, self.eval_returns = self.load_fn(
@@ -295,17 +208,6 @@ class PASS_ACAC(AgentCentricActorCritic):
 
             epi_count += self.train_freq
 
-            # PASS: post-training SMC updates
-            if self.smc is not None:
-                # Update lambda_llm decay
-                self.smc.update_lambda(self.total_timesteps)
-                # Check warmup status using critic loss
-                critic_loss = None
-                if self.learner.diagnostics.get('Joint/CriticLoss'):
-                    critic_loss = float(np.mean(
-                        self.learner.diagnostics['Joint/CriticLoss']))
-                self.smc.check_warmup(critic_loss)
-
             # Update target nets
             if self.c_target_soft_update:
                 self.learner.update_critic_target_net(soft=True)
@@ -316,7 +218,8 @@ class PASS_ACAC(AgentCentricActorCritic):
 
             # Evaluation
             if (self.eval_policy
-                    and epi_count % (self.eval_freq - (self.eval_freq % self.train_freq)) == 0):
+                    and epi_count % (self.eval_freq
+                                     - (self.eval_freq % self.train_freq)) == 0):
                 self.envs_runner.run(n_epis=self.eval_num_epi, test_mode=True)
                 assert len(self.envs_runner.eval_returns) >= self.eval_num_epi
                 self.eval_returns.append(
@@ -336,7 +239,7 @@ class PASS_ACAC(AgentCentricActorCritic):
                 self.sampling_time = 0
                 self.training_time = 0
 
-            # Checkpoint saving
+            # Checkpoint
             if self.total_timesteps > (save_checkpoint_ind + 1) * timestep_gap:
                 self.save_fn(
                     self.seed, epi_count, self.eval_returns,
@@ -350,13 +253,12 @@ class PASS_ACAC(AgentCentricActorCritic):
             self.controller, self.learner, self.envs_runner,
             self.save_dir, max_save=self.max_checkpoint + 1)
         self.envs_runner.close()
-        print(f"[{self.seed}] PASS training complete.", flush=True)
+        print(f"[{self.seed}] PASS v3 training complete.", flush=True)
 
     def log_diagnostics(self, epi_count, eps):
-        """Extended diagnostics with SMC and VS metrics."""
+        """Diagnostics logging."""
         wandb_log_stats = {}
 
-        # Runner diagnostics (same as parent)
         runner_diag = self.envs_runner.get_diagnostics()
         for k, v in runner_diag.items():
             if 'Agent' in k:
@@ -378,31 +280,10 @@ class PASS_ACAC(AgentCentricActorCritic):
 
         self.total_timesteps += np.sum(runner_diag['Train/EpiLen'])
 
-        # Learner diagnostics
         learner_diag = self.learner.get_diagnostics()
         for k, v in learner_diag.items():
             logger.record_tabular(k, np.mean(v))
             wandb_log_stats[k] = np.mean(v)
-
-        # PASS: SMC diagnostics
-        if self.smc is not None:
-            smc_diag = self.smc.get_diagnostics()
-            for k, v in smc_diag.items():
-                logger.record_tabular(k, v)
-                wandb_log_stats[k] = v
-
-        # PASS: VS Monitor diagnostics
-        if self.vs_monitor is not None:
-            vs_diag = self.vs_monitor.get_diagnostics()
-            for k, v in vs_diag.items():
-                if isinstance(v, (int, float)):
-                    logger.record_tabular(k, v)
-                    wandb_log_stats[k] = v
-                elif isinstance(v, dict):
-                    for gid, gv in v.items():
-                        key = f'{k}/goal_{gid}'
-                        logger.record_tabular(key, gv)
-                        wandb_log_stats[key] = gv
 
         logger.record_tabular('Eps', eps)
         logger.record_tabular('Episodes', epi_count)
@@ -419,13 +300,13 @@ class PASS_ACAC(AgentCentricActorCritic):
             log_stat_wandb(wandb_log_stats, step=self.total_timesteps)
 
     # ------------------------------------------------------------------ #
-    #  Checkpoint save/load (Task 10.5)                                   #
+    #  Checkpoint save/load                                               #
     # ------------------------------------------------------------------ #
 
     def _save_checkpoint(self, run_id, epi_count, eval_returns,
                          controller, learner, envs_runner,
                          save_dir, max_save=2):
-        """Extended checkpoint: saves ACAC state + PASS-specific state."""
+        """Save checkpoint: ACAC state only (no SMC/VS state in v3)."""
         import torch as _torch
         import random as _random
 
@@ -433,7 +314,6 @@ class PASS_ACAC(AgentCentricActorCritic):
         os.makedirs(save_base, exist_ok=True)
         PATH = os.path.join(save_base, f'{run_id}_genric_' + '{}.tar')
 
-        # Rotate old checkpoints
         for n in range(max_save - 1, 0, -1):
             src = PATH.format(n)
             dst = PATH.format(n + 1)
@@ -448,29 +328,18 @@ class PASS_ACAC(AgentCentricActorCritic):
             'torch_random_state': _torch.random.get_rng_state(),
             'envs_runner_returns': envs_runner.train_returns,
             'eval_returns': eval_returns,
-            'joint_critic_net_state_dict': learner.joint_critic_net.state_dict(),
-            'joint_critic_tgt_net_state_dict': learner.joint_critic_tgt_net.state_dict(),
+            'joint_critic_net_state_dict':
+                learner.joint_critic_net.state_dict(),
+            'joint_critic_tgt_net_state_dict':
+                learner.joint_critic_tgt_net.state_dict(),
             'joint_critic_optimizer_state_dict': (
                 learner.joint_critic_optimizer.state_dict()
                 if learner.joint_critic_optimizer is not None else None),
             'actor_critic_optimizer_state_dict': (
                 learner.actor_critic_optimizer.state_dict()
-                if getattr(learner, 'actor_critic_optimizer', None) is not None
-                else None),
+                if getattr(learner, 'actor_critic_optimizer', None)
+                is not None else None),
         }
-
-        # PASS-specific state
-        if self.smc is not None:
-            save_dict['pass_smc'] = {
-                'lambda_llm': self.smc.lambda_llm,
-                'warmup_active': self.smc.warmup_active,
-                'episode_count': self.smc.episode_count,
-                'smc_call_count': self.smc.smc_call_count,
-            }
-        if self.vs_monitor is not None:
-            save_dict['pass_vs'] = {
-                'consecutive_suppressed': list(self.vs_monitor.consecutive_suppressed),
-            }
 
         _torch.save(save_dict, PATH)
 
@@ -504,10 +373,11 @@ class PASS_ACAC(AgentCentricActorCritic):
                     if agent.actor_optimizer is not None else None),
             }, agent_path.format(1))
 
-        print(f"PASS checkpoint saved: {PATH}")
+        print(f"PASS v3 checkpoint saved: {PATH}")
 
-    def _load_checkpoint(self, run_id, save_dir, controller, learner, envs_runner):
-        """Extended checkpoint load: restores ACAC state + PASS-specific state."""
+    def _load_checkpoint(self, run_id, save_dir, controller, learner,
+                         envs_runner):
+        """Load checkpoint."""
         import torch as _torch
         import random as _random
 
@@ -521,21 +391,14 @@ class PASS_ACAC(AgentCentricActorCritic):
         _torch.set_rng_state(ckpt['torch_random_state'])
         envs_runner.train_returns = ckpt['envs_runner_returns']
         eval_returns = ckpt['eval_returns']
-        learner.joint_critic_net.load_state_dict(ckpt['joint_critic_net_state_dict'])
-        learner.joint_critic_tgt_net.load_state_dict(ckpt['joint_critic_tgt_net_state_dict'])
-        if learner.joint_critic_optimizer is not None and ckpt.get('joint_critic_optimizer_state_dict'):
-            learner.joint_critic_optimizer.load_state_dict(ckpt['joint_critic_optimizer_state_dict'])
-
-        # Restore PASS-specific state
-        if self.smc is not None and 'pass_smc' in ckpt:
-            smc_state = ckpt['pass_smc']
-            self.smc.lambda_llm = smc_state['lambda_llm']
-            self.smc.warmup_active = smc_state['warmup_active']
-            self.smc.episode_count = smc_state['episode_count']
-            self.smc.smc_call_count = smc_state['smc_call_count']
-        if self.vs_monitor is not None and 'pass_vs' in ckpt:
-            vs_state = ckpt['pass_vs']
-            self.vs_monitor.consecutive_suppressed = list(vs_state['consecutive_suppressed'])
+        learner.joint_critic_net.load_state_dict(
+            ckpt['joint_critic_net_state_dict'])
+        learner.joint_critic_tgt_net.load_state_dict(
+            ckpt['joint_critic_tgt_net_state_dict'])
+        if (learner.joint_critic_optimizer is not None
+                and ckpt.get('joint_critic_optimizer_state_dict')):
+            learner.joint_critic_optimizer.load_state_dict(
+                ckpt['joint_critic_optimizer_state_dict'])
 
         # Load env random states
         for idx, parent in enumerate(envs_runner.parents):
@@ -549,9 +412,12 @@ class PASS_ACAC(AgentCentricActorCritic):
             agent_path = os.path.join(
                 load_base, f'{run_id}_agent_{idx}_1.tar')
             agent_ckpt = _torch.load(agent_path)
-            agent.actor_net.load_state_dict(agent_ckpt['actor_net_state_dict'])
-            if agent.actor_optimizer is not None and agent_ckpt.get('actor_optimizer_state_dict'):
-                agent.actor_optimizer.load_state_dict(agent_ckpt['actor_optimizer_state_dict'])
+            agent.actor_net.load_state_dict(
+                agent_ckpt['actor_net_state_dict'])
+            if (agent.actor_optimizer is not None
+                    and agent_ckpt.get('actor_optimizer_state_dict')):
+                agent.actor_optimizer.load_state_dict(
+                    agent_ckpt['actor_optimizer_state_dict'])
 
-        print(f"PASS checkpoint loaded: {PATH}")
+        print(f"PASS v3 checkpoint loaded: {PATH}")
         return epi_count, eval_returns

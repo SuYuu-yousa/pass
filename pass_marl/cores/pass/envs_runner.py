@@ -1,35 +1,24 @@
 """
-PASSEnvsRunner: Extended environment runner for PASS framework.
+PASSEnvsRunner v3: Subtask-hint augmented environment runner.
 
-Inherits from ACAC's EnvsRunner. Key extensions:
-- Goal state management (current_goals, pending_goals, current_reward_fns)
-- Goal one-hot concatenation to observations
-- R_LLM auxiliary reward fusion into j_r
-- 15-field transition tuples (original 12 + goal_ids + j_r_env_orig + j_r_llm)
-- Full _step rewrite to fix negative index bug and add SMC trigger logic
-- Worker get_env_state command for StateTextualizer
-
-CRITICAL: _step is fully rewritten (not super()._step()) because:
-1. Parent uses env_return[-3] (mac_v) and env_return[-4] (terminate) with negative
-   indexing. With 15-field transitions, [-3]=goal_ids, [-4]=j_r_llm — semantically wrong.
-2. Inline reset needs goal one-hot concatenation to new obs.
+Key differences from v2:
+- No goal one-hot, no reward shaping, no lambda_llm, no 15-field transitions
+- SubtaskPlanner generates subtask sequences at episode start
+- obs = env_obs(32) + all_agent_subtask_hints(n_agent) + my_progress(1)
+- Standard 12-field transitions (same as base ACAC)
+- Subtask advances when agent's macro-action completes (mac_done)
 """
 
 import numpy as np
 import random
 import torch
-import torch.nn.functional as F
-import time
 from multiprocessing import Process, Pipe
 
 from acac.acac_marl.cores.acac.envs_runner import EnvsRunner
 
 
 def pass_worker(child, env, gamma, seed, worker_idx):
-    """
-    Extended worker function with get_env_state command.
-    Identical to ACAC worker except for the added get_env_state command.
-    """
+    """Worker with get_env_state command for SubtaskPlanner."""
     random.seed(seed)
     np.random.seed(seed)
 
@@ -42,7 +31,6 @@ def pass_worker(child, env, gamma, seed, worker_idx):
                 valid = info['mac_done']
                 n_delivery += info.get("shelf_deliveries", 0)
 
-                # accumulate reward of individual macro-action
                 for idx, v in enumerate(valid):
                     if last_valid[idx]:
                         accu_rewards[idx] = reward[idx]
@@ -50,43 +38,38 @@ def pass_worker(child, env, gamma, seed, worker_idx):
                         last_mac_start[idx] = 1
                     else:
                         mac_act_step[idx] += 1
-                        accu_rewards[idx] = accu_rewards[idx] + gamma**(mac_act_step[idx]-1)*reward[idx]
+                        accu_rewards[idx] = (accu_rewards[idx]
+                                             + gamma ** (mac_act_step[idx] - 1) * reward[idx])
 
-                # accumulate reward of joint-macro-action
                 if last_joint_valid:
-                    accu_joint_reward = sum(reward)/env.n_agent
+                    accu_joint_reward = sum(reward) / env.n_agent
                     mac_joint_act_step = 1
                 else:
                     mac_joint_act_step += 1
-                    accu_joint_reward += gamma**(mac_joint_act_step-1)*sum(reward)/env.n_agent
+                    accu_joint_reward += (gamma ** (mac_joint_act_step - 1)
+                                          * sum(reward) / env.n_agent)
 
                 last_valid = valid
                 last_joint_valid = max(valid)
                 avail_actions = env.get_avail_actions()
 
-                disc_r += gamma**step * sum(reward) / env.n_agent
+                disc_r += gamma ** step * sum(reward) / env.n_agent
                 sum_r += sum(reward) / env.n_agent
                 step += 1
 
-                # send experience back
-                child.send((last_obs,
-                            last_mac_start,
-                            action,
-                            accu_rewards,
-                            accu_joint_reward,
-                            obs,
-                            avail_actions,
-                            terminate,
-                            valid,
-                            max(valid)))
+                child.send((last_obs, last_mac_start, action,
+                            accu_rewards, accu_joint_reward,
+                            obs, avail_actions, terminate, valid, max(valid)))
 
                 last_mac_start = [0] * env.n_agent
                 last_obs = obs
+
             elif cmd == "render":
                 child.send(env.render(mode="rgb_array"))
 
             elif cmd == 'get_info':
-                info = {'r': sum_r, 'l': step, 'R': disc_r, 'n_delivery': n_delivery}
+                info = {'r': sum_r, 'l': step, 'R': disc_r,
+                        'n_delivery': n_delivery}
                 child.send(info)
 
             elif cmd == 'reset':
@@ -105,11 +88,10 @@ def pass_worker(child, env, gamma, seed, worker_idx):
                 disc_r = 0.0
                 sum_r = 0.0
                 n_delivery = 0
-
-                child.send((last_obs, h_state, last_action, last_valid, avail_actions))
+                child.send((last_obs, h_state, last_action,
+                            last_valid, avail_actions))
 
             elif cmd == 'get_env_state':
-                # PASS extension: return serialized environment state for StateTextualizer
                 state_dict = {
                     'agents': [
                         {
@@ -156,28 +138,24 @@ def pass_worker(child, env, gamma, seed, worker_idx):
 
 class PASSEnvsRunner(EnvsRunner):
     """
-    Extended environment runner for PASS framework.
+    PASS v3 environment runner with subtask hint augmentation.
 
-    Adds goal state management, goal one-hot obs concatenation,
-    R_LLM reward fusion, and SMC trigger logic.
+    obs encoding per agent:
+        [env_obs(32), agent_0_subtask_hint, agent_1_subtask_hint, ..., my_progress]
+        where subtask_hint = current_subtask_id / n_action (normalized to [0,1])
+        and progress = current_step_in_sequence / sequence_length
+
+    n_subtask_dims = n_agent + 1
     """
 
     def __init__(self, env, n_envs, controller, memory, env_terminate_step,
                  gamma, seed, obs_last_action=False, trace_len=200,
-                 parallel=True, smc=None, goal_space=None, n_goal_types=0,
-                 smc_trigger_mode="episode_start+periodic",
-                 smc_periodic_steps=30, goal_source="smc"):
-        # Store PASS-specific params before super().__init__ spawns workers
-        self.smc = smc
-        self.goal_space = goal_space
-        self.n_goal_types = n_goal_types
-        self.smc_trigger_mode = smc_trigger_mode
-        self.smc_periodic_steps = smc_periodic_steps
-        self.goal_source = goal_source  # "smc" | "random" | "none"
+                 parallel=True, subtask_planner=None):
+        # Store before super().__init__ spawns workers
+        self.subtask_planner = subtask_planner
+        self.n_action = env.n_action[0]  # all agents share same action space
 
-        # We need to override the worker function, so we override __init__
-        # to use pass_worker instead of the default worker.
-        # We replicate the parent __init__ but swap the worker function.
+        # Replicate parent __init__ but use pass_worker
         self.env = env
         self.max_epi_step = env_terminate_step
         self.n_envs = n_envs
@@ -186,16 +164,17 @@ class PASSEnvsRunner(EnvsRunner):
         self.parallel = parallel
         self.batch_idx = 0
         self.controller = controller
-        self.parents, self.children = [list(i) for i in zip(*[Pipe() for _ in range(n_envs)])]
-        # Use pass_worker instead of worker
-        self.envs = [Process(target=pass_worker, args=(child, env, gamma, seed+idx, idx))
+        self.parents, self.children = [list(i) for i in
+                                       zip(*[Pipe() for _ in range(n_envs)])]
+        self.envs = [Process(target=pass_worker,
+                             args=(child, env, gamma, seed + idx, idx))
                      for idx, child in enumerate(self.children)]
         self.memory = memory
         self.obs_last_action = obs_last_action
         self.episodes = [[] for _ in range(n_envs)]
         self.frames = [[] for _ in range(n_envs)]
 
-        # Train/eval statistics (same as parent)
+        # Stats (same as parent)
         self.train_returns = []
         self.train_disc_returns = []
         self.train_epi_len = []
@@ -218,115 +197,108 @@ class PASSEnvsRunner(EnvsRunner):
         self.obs_history = None
         self.time_seq = None
 
-        # Start worker processes
-        for env in self.envs:
-            env.daemon = True
-            env.start()
+        for env_proc in self.envs:
+            env_proc.daemon = True
+            env_proc.start()
         for child in self.children:
             child.close()
 
-        # --- PASS-specific state ---
-        # Per env × per agent current goal_id (0 = NONE)
-        self.current_goals = [[0] * self.n_agent for _ in range(n_envs)]
-        # Per env current reward function (callable or None)
-        self.current_reward_fns = [None] * n_envs
-        # Pending goals buffer (updated when agent finishes macro-action)
-        self.pending_goals = [[None] * self.n_agent for _ in range(n_envs)]
-        # Joint macro-step counter for periodic SMC trigger
-        self.joint_macro_step_count = [0] * n_envs
+        # --- Subtask state per env ---
+        # plans[env_idx] = {agent_id: [subtask_id, ...]}
+        self.plans = [None] * n_envs
+        # progress[env_idx][agent_idx] = current index in subtask sequence
+        self.progress = [[0] * self.n_agent for _ in range(n_envs)]
 
     # ------------------------------------------------------------------ #
-    #  Goal helpers                                                       #
+    #  Subtask hint helpers                                               #
     # ------------------------------------------------------------------ #
 
-    def _make_goal_onehot(self, env_idx):
-        """Generate per-agent goal one-hot vectors for a given env."""
-        onehots = []
-        for agent_idx in range(self.n_agent):
-            oh = torch.zeros(1, self.n_goal_types)
-            gid = self.current_goals[env_idx][agent_idx]
-            if gid > 0:  # 0 = NONE → all zeros
-                oh[0, gid] = 1.0
-            onehots.append(oh)
-        return onehots
+    def _get_subtask_hints(self, env_idx, agent_idx):
+        """Build subtask hint vector for one agent: [all_hints..., my_progress].
 
-    def _concat_goal_to_obs(self, obs_list, env_idx):
-        """Concatenate goal one-hot to a list of per-agent obs tensors."""
-        if self.n_goal_types <= 0:
-            return obs_list
-        goal_oh = self._make_goal_onehot(env_idx)
-        return [torch.cat([o, g], dim=-1) for o, g in zip(obs_list, goal_oh)]
-
-    def _concat_zero_goal_to_obs(self, obs_list):
-        """Concatenate zero goal one-hot (for reset / NONE goal)."""
-        if self.n_goal_types <= 0:
-            return obs_list
-        zero_goal = torch.zeros(1, self.n_goal_types)
-        return [torch.cat([o, zero_goal], dim=-1) for o in obs_list]
-
-    def _assign_goals_from_smc(self, env_idx, global_obs=None):
-        """Call SMC to generate goals and reward_fn, update state."""
-        if self.smc is None:
-            return
-        # Get env state from worker (only env_idx=0 for multi-env)
-        self.parents[env_idx].send(("get_env_state", None))
-        env_state = self.parents[env_idx].recv()
-
-        goal_ids, reward_fn = self.smc.generate_goals(
-            global_obs=global_obs,
-            env_state=env_state,
-            n_agent=self.n_agent,
-        )
-        # Apply to all envs (shared goal strategy)
-        for eidx in range(self.n_envs):
-            for aidx in range(self.n_agent):
-                self.pending_goals[eidx][aidx] = goal_ids[aidx]
-            self.current_reward_fns[eidx] = reward_fn
-
-    def _assign_random_goals(self, env_idx=None):
-        """Assign random goal_ids. If env_idx given, only that env; else all."""
-        if self.goal_space is None:
-            return
-        envs = range(self.n_envs) if env_idx is None else [env_idx]
-        for eidx in envs:
-            for aidx in range(self.n_agent):
-                # Random goal from 1..n_types-1 (exclude NONE=0)
-                gid = random.randint(1, self.n_goal_types - 1)
-                self.current_goals[eidx][aidx] = gid
-
-    def _reset_goal_state(self, env_idx):
-        """Reset goal state for a given env (on episode boundary)."""
-        self.current_goals[env_idx] = [0] * self.n_agent
-        self.pending_goals[env_idx] = [None] * self.n_agent
-        self.current_reward_fns[env_idx] = None
-        self.joint_macro_step_count[env_idx] = 0
-
-    def _apply_pending_goals(self, env_idx, mac_valid):
-        """Apply pending goals for agents that just finished a macro-action."""
+        Returns tensor of shape (1, n_agent + 1).
+        """
+        hints = []
+        plan = self.plans[env_idx]
         for aidx in range(self.n_agent):
-            if mac_valid[aidx] and self.pending_goals[env_idx][aidx] is not None:
-                self.current_goals[env_idx][aidx] = self.pending_goals[env_idx][aidx]
-                self.pending_goals[env_idx][aidx] = None
+            if plan is not None and aidx in plan:
+                seq = plan[aidx]
+                prog = self.progress[env_idx][aidx]
+                subtask_id = seq[prog] if prog < len(seq) else 0
+                # Normalize to [0, 1]
+                hints.append(subtask_id / self.n_action)
+            else:
+                hints.append(0.0)
+
+        # My progress: fraction of sequence completed
+        if plan is not None and agent_idx in plan:
+            seq_len = len(plan[agent_idx])
+            my_prog = self.progress[env_idx][agent_idx] / max(seq_len, 1)
+        else:
+            my_prog = 0.0
+        hints.append(my_prog)
+
+        return torch.tensor(hints, dtype=torch.float32).view(1, -1)
+
+    def _augment_obs(self, obs_list, env_idx):
+        """Concatenate subtask hints to each agent's obs."""
+        if self.subtask_planner is None:
+            return obs_list
+        augmented = []
+        for aidx, obs in enumerate(obs_list):
+            hint = self._get_subtask_hints(env_idx, aidx)
+            augmented.append(torch.cat([obs, hint], dim=-1))
+        return augmented
+
+    def _init_plan(self, env_idx):
+        """Generate subtask plan for an env (episode start)."""
+        if self.subtask_planner is None:
+            self.plans[env_idx] = None
+            return
+        # Try to get env_state for state-aware planning
+        try:
+            self.parents[env_idx].send(("get_env_state", None))
+            env_state = self.parents[env_idx].recv()
+        except Exception:
+            env_state = None
+        self.plans[env_idx] = self.subtask_planner.plan(env_state, self.n_agent)
+        self.progress[env_idx] = [0] * self.n_agent
+
+    def _advance_subtask(self, env_idx, mac_valid_bools):
+        """Advance subtask progress for agents that finished a macro-action."""
+        if self.plans[env_idx] is None:
+            return
+        for aidx in range(self.n_agent):
+            if mac_valid_bools[aidx]:
+                plan = self.plans[env_idx]
+                if aidx in plan:
+                    seq = plan[aidx]
+                    if self.progress[env_idx][aidx] < len(seq):
+                        self.progress[env_idx][aidx] += 1
+
 
     # ------------------------------------------------------------------ #
     #  _reset override                                                    #
     # ------------------------------------------------------------------ #
 
     def _reset(self):
-        # Send reset to all workers
         for parent in self.parents:
             parent.send(("reset", None))
 
-        self.last_obses, self.h_states, self.last_actions, self.last_valids, self.avail_actions = \
+        self.last_obses, self.h_states, self.last_actions, \
+            self.last_valids, self.avail_actions = \
             [list(i) for i in zip(*[parent.recv() for parent in self.parents])]
         self.last_obses = [self.obs_to_tensor(obs) for obs in self.last_obses]
         assert all([_h is None for h in self.h_states for _h in h])
 
-        self.h_states = torch.zeros(self.n_envs, self.n_agent,
-                                    self.controller.a_rnn_layer_size).to(self.controller.device)
+        self.h_states = torch.zeros(
+            self.n_envs, self.n_agent, self.controller.a_rnn_layer_size
+        ).to(self.controller.device)
 
-        self.obs_history = [[[] for _ in range(self.n_agent)] for _ in range(len(self.parents))]
-        self.time_seq = [[[] for _ in range(self.n_agent)] for _ in range(len(self.parents))]
+        self.obs_history = [[[] for _ in range(self.n_agent)]
+                            for _ in range(self.n_envs)]
+        self.time_seq = [[[] for _ in range(self.n_agent)]
+                         for _ in range(self.n_envs)]
         self.step_count = [0] * self.n_envs
 
         self.last_actions = [self.action_to_tensor(a) for a in self.last_actions]
@@ -334,85 +306,32 @@ class PASSEnvsRunner(EnvsRunner):
             self.last_obses = [self.rebuild_obs(self.env, obs, a)
                                for obs, a in zip(self.last_obses, self.last_actions)]
 
-        # PASS: concatenate zero goal one-hot to initial obs (32 → 42 dim)
-        if self.n_goal_types > 0:
-            self.last_obses = [self._concat_zero_goal_to_obs(obs) for obs in self.last_obses]
+        # Generate subtask plans and augment obs
+        for eidx in range(self.n_envs):
+            self._init_plan(eidx)
+            self.last_obses[eidx] = self._augment_obs(self.last_obses[eidx], eidx)
 
-        # Build obs_history with correct (42-dim) obs
-        for i in range(len(self.parents)):
+        for i in range(self.n_envs):
             self._construct_obs_history(self.last_obses[i], self.last_valids[i], i)
 
-        self.last_valids = [self.mac_done_to_tensor(mac_done) for mac_done in self.last_valids]
-        self.avail_actions = [self.avail_action_to_tensor(aa) for aa in self.avail_actions]
+        self.last_valids = [self.mac_done_to_tensor(v) for v in self.last_valids]
+        self.avail_actions = [self.avail_action_to_tensor(aa)
+                              for aa in self.avail_actions]
 
         self.n_epi_count = 0
         self.macro_step_count = [[0] * self.n_agent for _ in range(self.n_envs)]
         self.episodes = [[] for _ in range(self.n_envs)]
 
-        # PASS: reset goal state for all envs
-        for eidx in range(self.n_envs):
-            self._reset_goal_state(eidx)
-
-        # PASS: assign initial goals if applicable
-        if self.goal_source == "smc" and self.smc is not None:
-            if self.smc.should_trigger("episode_start", episode_start=True):
-                self._assign_goals_from_smc(env_idx=0)
-                # Immediately apply pending → current (episode start)
-                for eidx in range(self.n_envs):
-                    for aidx in range(self.n_agent):
-                        if self.pending_goals[eidx][aidx] is not None:
-                            self.current_goals[eidx][aidx] = self.pending_goals[eidx][aidx]
-                            self.pending_goals[eidx][aidx] = None
-                # Re-concat goal one-hot with actual goals
-                if self.n_goal_types > 0:
-                    for eidx in range(self.n_envs):
-                        # Strip old zero goal, concat new goal
-                        base_obs = [o[:, :o.shape[1] - self.n_goal_types] for o in self.last_obses[eidx]]
-                        self.last_obses[eidx] = self._concat_goal_to_obs(base_obs, eidx)
-                        # Rebuild obs_history
-                        self.obs_history[eidx] = [[] for _ in range(self.n_agent)]
-                        self.time_seq[eidx] = [[] for _ in range(self.n_agent)]
-                        self._construct_obs_history(self.last_obses[eidx], self.last_valids[eidx], eidx)
-        elif self.goal_source == "random":
-            self._assign_random_goals()
-            if self.n_goal_types > 0:
-                for eidx in range(self.n_envs):
-                    base_obs = [o[:, :o.shape[1] - self.n_goal_types] for o in self.last_obses[eidx]]
-                    self.last_obses[eidx] = self._concat_goal_to_obs(base_obs, eidx)
-                    self.obs_history[eidx] = [[] for _ in range(self.n_agent)]
-                    self.time_seq[eidx] = [[] for _ in range(self.n_agent)]
-                    self._construct_obs_history(self.last_obses[eidx], self.last_valids[eidx], eidx)
-
     # ------------------------------------------------------------------ #
-    #  _step full rewrite                                                 #
+    #  _step override                                                     #
     # ------------------------------------------------------------------ #
 
     def _step(self, eps=0.0, test_mode=False, render=False):
-        """
-        Full rewrite of EnvsRunner._step.
-
-        Cannot call super()._step() because:
-        1. Parent uses env_return[-3] (mac_v) and env_return[-4] (terminate)
-           which break with 15-field transitions.
-        2. Inline reset needs goal one-hot concatenation.
-
-        All negative indices replaced with positive indices:
-        - env_return[8]  = terminate
-        - env_return[9]  = mac_v (per-agent)
-        - env_return[6]  = next_obs
-        - env_return[7]  = next_avail_actions
-        """
         history, masking, time_seq = self._obs_history_to_tensor()
         actions, self.h_states = self.controller.select_action(
-            self.last_obses,
-            self.h_states,
-            self.last_valids,
-            self.avail_actions,
-            eps=eps,
-            test_mode=test_mode,
-            obs_history=history,
-            attn_mask=masking,
-            time_seq=time_seq)
+            self.last_obses, self.h_states, self.last_valids,
+            self.avail_actions, eps=eps, test_mode=test_mode,
+            obs_history=history, attn_mask=masking, time_seq=time_seq)
 
         for env_idx, parent in enumerate(self.parents):
             for agent_idx, action in enumerate(actions[env_idx]):
@@ -422,61 +341,48 @@ class PASSEnvsRunner(EnvsRunner):
             parent.send(("step", actions[env_idx]))
             self.step_count[env_idx] += 1
 
-        # Collect envs' returns
         for idx, parent in enumerate(self.parents):
             env_return = parent.recv()
             env_return = self._exp_to_tensor(idx, env_return, eps)
             self.episodes[idx].append(env_return)
 
-            # Use POSITIVE indices (not negative) for 15-field transition
-            self.last_obses[idx] = env_return[6]   # next_obs (already 42-dim)
-            self.avail_actions[idx] = env_return[7] # next_avail_actions
-            self.last_valids[idx] = env_return[9]   # mac_v (positive index)
+            # Standard 12-field: use negative indices like base ACAC
+            self.last_obses[idx] = env_return[6]    # next_obs (augmented)
+            self.avail_actions[idx] = env_return[7]  # next_avail_actions
+            mac_v = env_return[-3]                   # mac_valid list
+            self.last_valids[idx] = mac_v
 
-            self._construct_obs_history(self.last_obses[idx], self.last_valids[idx], idx)
+            self._construct_obs_history(self.last_obses[idx],
+                                        self.last_valids[idx], idx)
 
             if self.obs_last_action and sum(self.last_valids[idx]) > 0:
                 for nth in range(self.n_agent):
                     if self.last_valids[idx][nth]:
                         self.last_actions[idx][nth] = env_return[3][nth]
 
-            # PASS: apply pending goals for agents that finished macro-action
-            mac_v_list = env_return[9]  # List[tensor(1,1) bool]
-            mac_v_bools = [v.item() for v in mac_v_list]
-            old_goals = list(self.current_goals[idx])  # snapshot before update
-            self._apply_pending_goals(idx, mac_v_bools)
+            # Advance subtask on mac_done
+            mac_v_bools = [v.item() for v in mac_v]
+            self._advance_subtask(idx, mac_v_bools)
 
-            # If any goal changed, update last_obses AND obs_history to reflect
-            # new goal one-hot so that next select_action sees the correct goal.
-            # BUG-2 fix: also update the last obs_history entry, because
-            # select_action reads obs_history[:, [idx], -1], not last_obses.
-            if self.n_goal_types > 0 and self.current_goals[idx] != old_goals:
-                base_obs = [o[:, :o.shape[1] - self.n_goal_types]
-                            for o in self.last_obses[idx]]
-                self.last_obses[idx] = self._concat_goal_to_obs(base_obs, idx)
-                # Update the last entry in obs_history for agents whose goal changed
+            # After advancing, update last_obses to reflect new subtask hints
+            if self.subtask_planner is not None and any(mac_v_bools):
+                n_st = self.controller.n_subtask_dims
+                base_obs = [o[:, :-n_st] for o in self.last_obses[idx]]
+                self.last_obses[idx] = self._augment_obs(base_obs, idx)
+                # Update last obs_history entry for agents whose subtask changed
                 for aidx in range(self.n_agent):
-                    if (self.obs_history[idx][aidx]
-                            and self.current_goals[idx][aidx] != old_goals[aidx]):
-                        old_entry = self.obs_history[idx][aidx][-1]
-                        base_entry = old_entry[:, :old_entry.shape[1] - self.n_goal_types]
-                        oh = torch.zeros(1, self.n_goal_types)
-                        gid = self.current_goals[idx][aidx]
-                        if gid > 0:
-                            oh[0, gid] = 1.0
-                        self.obs_history[idx][aidx][-1] = torch.cat([base_entry, oh], dim=-1)
+                    if mac_v_bools[aidx] and self.obs_history[idx][aidx]:
+                        old = self.obs_history[idx][aidx][-1]
+                        base = old[:, :-n_st]
+                        hint = self._get_subtask_hints(idx, aidx)
+                        self.obs_history[idx][aidx][-1] = torch.cat(
+                            [base, hint], dim=-1)
 
-            # PASS: track joint macro-steps for periodic SMC trigger
-            j_mac_v = env_return[10]  # joint_mac_valid tensor(1,1)
-            if j_mac_v.item():
-                self.joint_macro_step_count[idx] += 1
-
-            # Check if episode is done (use POSITIVE index: env_return[8] = terminate)
-            terminate = env_return[8]  # tensor(1,1)
+            # Episode done?
+            terminate = env_return[-4]  # terminate tensor
             if terminate[0].item() or self.step_count[idx] == self.max_epi_step:
                 self.n_epi_count += 1
 
-                # Collect return info
                 parent.send(("get_info", None))
                 info = parent.recv()
                 if not test_mode:
@@ -489,9 +395,9 @@ class PASSEnvsRunner(EnvsRunner):
                     self.train_disc_returns_new.append(info['R'])
                     self.train_epi_len_new.append(info['l'])
                     self.train_n_delivery_new.append(info['n_delivery'])
-                    for agent_idx in range(self.n_agent):
-                        self.train_len_macro_actions_new[agent_idx].append(
-                            self.macro_step_count[idx][agent_idx])
+                    for ai in range(self.n_agent):
+                        self.train_len_macro_actions_new[ai].append(
+                            self.macro_step_count[idx][ai])
                 else:
                     self.eval_returns.append(info['r'])
                     self.eval_disc_returns.append(info['R'])
@@ -500,11 +406,11 @@ class PASSEnvsRunner(EnvsRunner):
                     self.eval_disc_returns_new.append(info['R'])
                     self.eval_epi_len_new.append(info['l'])
                     self.eval_n_delivery_new.append(info['n_delivery'])
-                    for agent_idx in range(self.n_agent):
-                        self.eval_len_macro_actions_new[agent_idx].append(
-                            self.macro_step_count[idx][agent_idx])
+                    for ai in range(self.n_agent):
+                        self.eval_len_macro_actions_new[ai].append(
+                            self.macro_step_count[idx][ai])
 
-                # Inline reset: immediately start a new episode
+                # Inline reset
                 parent.send(("reset", None))
                 self.last_obses[idx], h_states, self.last_actions[idx], \
                     self.last_valids[idx], self.avail_actions[idx] = parent.recv()
@@ -520,130 +426,53 @@ class PASSEnvsRunner(EnvsRunner):
                     self.last_obses[idx] = self.rebuild_obs(
                         self.env, self.last_obses[idx], self.last_actions[idx])
 
-                # PASS: concat goal one-hot to new obs (32 → 42 dim)
-                if self.n_goal_types > 0:
-                    self.last_obses[idx] = self._concat_zero_goal_to_obs(self.last_obses[idx])
+                # New episode: generate plan and augment obs
+                self._init_plan(idx)
+                self.last_obses[idx] = self._augment_obs(
+                    self.last_obses[idx], idx)
 
-                self.last_valids[idx] = self.mac_done_to_tensor(self.last_valids[idx])
-                self.avail_actions[idx] = self.avail_action_to_tensor(self.avail_actions[idx])
+                self.last_valids[idx] = self.mac_done_to_tensor(
+                    self.last_valids[idx])
+                self.avail_actions[idx] = self.avail_action_to_tensor(
+                    self.avail_actions[idx])
                 self.episodes[idx] = []
                 self.step_count[idx] = 0
                 self.macro_step_count[idx] = [0] * self.n_agent
 
-                # Rebuild obs_history with 42-dim obs
                 self.obs_history[idx] = [[] for _ in range(self.n_agent)]
                 self.time_seq[idx] = [[] for _ in range(self.n_agent)]
-                self._construct_obs_history(self.last_obses[idx], self.last_valids[idx], idx)
-
-                # PASS: reset goal state for this env
-                self._reset_goal_state(idx)
-
-                # PASS: assign goals for new episode
-                if self.goal_source == "smc" and self.smc is not None:
-                    if self.smc.should_trigger("episode_start", episode_start=True):
-                        self._assign_goals_from_smc(env_idx=idx)
-                        # Only apply pending goals for the env that just reset.
-                        # Other envs' pending_goals will be applied naturally when
-                        # their agents finish macro-actions (_apply_pending_goals).
-                        for aidx in range(self.n_agent):
-                            if self.pending_goals[idx][aidx] is not None:
-                                self.current_goals[idx][aidx] = self.pending_goals[idx][aidx]
-                                self.pending_goals[idx][aidx] = None
-                        # Re-concat goal one-hot for the reset env only
-                        if self.n_goal_types > 0:
-                            base_obs = [o[:, :o.shape[1] - self.n_goal_types]
-                                        for o in self.last_obses[idx]]
-                            self.last_obses[idx] = self._concat_goal_to_obs(base_obs, idx)
-                            self.obs_history[idx] = [[] for _ in range(self.n_agent)]
-                            self.time_seq[idx] = [[] for _ in range(self.n_agent)]
-                            self._construct_obs_history(
-                                self.last_obses[idx], self.last_valids[idx], idx)
-                elif self.goal_source == "random":
-                    self._assign_random_goals(env_idx=idx)
-                    if self.n_goal_types > 0:
-                        base_obs = [o[:, :o.shape[1] - self.n_goal_types]
-                                    for o in self.last_obses[idx]]
-                        self.last_obses[idx] = self._concat_goal_to_obs(base_obs, idx)
-                        self.obs_history[idx] = [[] for _ in range(self.n_agent)]
-                        self.time_seq[idx] = [[] for _ in range(self.n_agent)]
-                        self._construct_obs_history(
-                            self.last_obses[idx], self.last_valids[idx], idx)
-
-        # PASS: periodic SMC trigger (after processing all envs for this step)
-        if (self.goal_source == "smc" and self.smc is not None
-                and "periodic" in self.smc_trigger_mode):
-            # Check if env_idx=0 has reached the periodic trigger threshold
-            if (self.joint_macro_step_count[0] > 0
-                    and self.joint_macro_step_count[0] % self.smc_periodic_steps == 0):
-                if self.smc.should_trigger("periodic",
-                                           step_count=self.joint_macro_step_count[0]):
-                    self._assign_goals_from_smc(env_idx=0)
+                self._construct_obs_history(self.last_obses[idx],
+                                            self.last_valids[idx], idx)
 
     # ------------------------------------------------------------------ #
     #  _exp_to_tensor override                                            #
     # ------------------------------------------------------------------ #
 
     def _exp_to_tensor(self, env_idx, exp, eps):
-        """
-        Convert raw experience to tensor, extending to 15-field transition.
-
-        Returns 15-field tuple:
-        (last_obs, mac_start, avail_act, action, reward, j_r_total,
-         next_obs, next_avail_act, terminate, mac_v, j_mac_v, exp_v,
-         goal_ids, j_r_env_orig, j_r_llm)
-        """
-        # Call parent to get base 12-field transition
+        """Convert raw experience to 12-field tensor with augmented obs."""
+        # Get base 12-field from parent
         base = super()._exp_to_tensor(env_idx, exp, eps)
-        # base = (last_obs, mac_start, avail_act, action, reward, j_r,
-        #         next_obs, next_avail_act, terminate, mac_v, j_mac_v, exp_v)
+        # base[0] = last_obs (List[tensor(1, 32)]), base[6] = next_obs
 
-        last_obs = base[0]    # List[tensor(1, obs_dim)] per agent
-        j_r = base[5]         # tensor(1, 1)
-        next_obs = base[6]    # List[tensor(1, obs_dim)] per agent
+        if self.subtask_planner is None:
+            return base
 
-        # Concatenate goal one-hot to obs
-        if self.n_goal_types > 0:
-            goal_oh = self._make_goal_onehot(env_idx)
-            last_obs_with_goal = [torch.cat([o, g], dim=-1) for o, g in zip(last_obs, goal_oh)]
-            next_obs_with_goal = [torch.cat([o, g], dim=-1) for o, g in zip(next_obs, goal_oh)]
-        else:
-            last_obs_with_goal = last_obs
-            next_obs_with_goal = next_obs
+        last_obs = base[0]
+        next_obs = base[6]
 
-        # Compute R_LLM and fuse into j_r
-        j_r_env_orig = j_r.clone()
-        r_llm_val = 0.0
-        reward_fn = self.current_reward_fns[env_idx]
-        if reward_fn is not None and self.smc is not None:
-            try:
-                r_llm_val = reward_fn(exp[0], exp[2])  # (raw_obs, raw_actions)
-                if not isinstance(r_llm_val, (int, float)):
-                    r_llm_val = float(r_llm_val)
-            except Exception:
-                r_llm_val = 0.0
-        j_r_llm = torch.tensor(r_llm_val).float().view(1, -1)
+        # Augment obs with subtask hints
+        last_obs_aug = self._augment_obs(last_obs, env_idx)
+        next_obs_aug = self._augment_obs(next_obs, env_idx)
 
-        # Fuse: j_r_total = j_r + lambda_llm * r_llm
-        lambda_llm = self.smc.lambda_llm if self.smc is not None else 0.0
-        j_r_total = j_r + lambda_llm * j_r_llm
-
-        # Goal IDs for pseudo-termination detection
-        goal_ids = [torch.tensor(self.current_goals[env_idx][i]).view(1, -1)
-                    for i in range(self.n_agent)]
-
-        # Build 15-field transition
-        return (last_obs_with_goal,  # 0: obs (42-dim)
-                base[1],             # 1: mac_start
-                base[2],             # 2: avail_act
-                base[3],             # 3: action
-                base[4],             # 4: reward
-                j_r_total,           # 5: joint_reward (fused)
-                next_obs_with_goal,  # 6: next_obs (42-dim)
-                base[7],             # 7: next_avail_act
-                base[8],             # 8: terminate
-                base[9],             # 9: mac_v
-                base[10],            # 10: j_mac_v
-                base[11],            # 11: exp_v
-                goal_ids,            # 12: goal_ids
-                j_r_env_orig,        # 13: j_r_env_orig
-                j_r_llm)            # 14: j_r_llm
+        return (last_obs_aug,   # 0
+                base[1],        # 1: mac_start
+                base[2],        # 2: avail_act
+                base[3],        # 3: action
+                base[4],        # 4: reward
+                base[5],        # 5: j_r
+                next_obs_aug,   # 6: next_obs
+                base[7],        # 7: next_avail_act
+                base[8],        # 8: terminate
+                base[9],        # 9: mac_v
+                base[10],       # 10: j_mac_v
+                base[11])       # 11: exp_v

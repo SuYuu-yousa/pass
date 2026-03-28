@@ -163,8 +163,8 @@ def main():
 
     # Set save_dir
     if 'save_dir' not in config or config['save_dir'] is None:
-        strategy = config.get('smc_strategy', 'rule_based')
-        config['save_dir'] = f'pass_{env_name}_{strategy}_s{seed}'
+        strategy = config.get('smc_strategy', 'v3')
+        config['save_dir'] = f'pass_{env_name}_s{seed}'
 
     if 'resume' not in config:
         config['resume'] = False
@@ -188,6 +188,8 @@ def main():
 
     # Create env (pops env-specific keys from config)
     env, env_params = make_env(config)
+    # Pass task name to PASS_ACAC for SubtaskPlanner
+    config['task_name'] = env_params['task']
     print(f'Environment: {env_name}, n_agent={n_agent}')
     print(f'obs_size={env.obs_size}, n_action={env.n_action}')
     print(f'env_params: {env_params}')

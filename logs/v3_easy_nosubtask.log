@@ -1,0 +1,162 @@
+
+libgomp: Invalid value for environment variable OMP_NUM_THREADS
+Gym has been unmaintained since 2022 and does not support NumPy 2.0 amongst other critical functionality.
+Please upgrade to Gymnasium, the maintained drop-in replacement of Gym, or contact the authors of your software and request that they upgrade.
+Users of this version of Gym should be able to simply replace 'import gym' with 'import gymnasium as gym' in the vast majority of cases.
+See the migration guide at https://gymnasium.farama.org/introduction/migration_guide/ for additional information.
+
+libgomp: Invalid value for environment variable OMP_NUM_THREADS
+Environment: ovcA7_2a_v3_nosubtask, n_agent=2
+obs_size=[30, 30], n_action=[14, 14]
+env_params: {'grid_dim': [7, 7], 'map_type': 'A', 'n_agent': 2, 'task': 'lettuce-tomato salad', 'rewardList': {'subtask finished': 10, 'correct delivery': 200, 'wrong delivery': -5, 'step penalty': -0.1}, 'debug': False}
+=== PASS Config ===
+  GAE_lambda: 0.95
+  TD_lambda: 0.0
+  a_lr: 0.0005
+  a_mlp_layer_size: [128, 64]
+  a_rnn_layer_size: 64
+  adv_hys: False
+  adv_hys_end: 1.0
+  adv_hys_start: 1.0
+  c_hys_end: 1.0
+  c_hys_start: 1.0
+  c_lr: 0.0005
+  c_mlp_layer_size: [128, 64]
+  c_rnn_layer_size: 64
+  c_target_soft_update: True
+  c_target_update_freq: 50
+  c_train_iteration: 1
+  cc_n_head: 2
+  clip_ratio: 0.1
+  critic_hys: False
+  device: cuda
+  duplicate: False
+  enc_n_head: 4
+  env_terminate_step: 200
+  eps_end: 0.01
+  eps_stable_at: 5000
+  eps_start: 0.5
+  etrpy_w_end: 0.001
+  etrpy_w_stable_at: 20000
+  etrpy_w_start: 0.01
+  eval_freq: 200
+  eval_num_epi: 20
+  eval_policy: True
+  gamma: 0.99
+  grad_clip_norm: 10.0
+  grad_clip_value: None
+  hys_stable_at: 4000
+  max_checkpoint: 10
+  n_agent: 2
+  n_env: 4
+  n_layer: 1
+  n_minibatch: 8
+  n_step_TD: 0
+  n_train_repeat: 4
+  obs_last_action: False
+  parallel: True
+  resume: False
+  sample_epi: False
+  save_dir: pass_ovcA7_2a_v3_nosubtask_s0
+  seed: 0
+  share_encoder: True
+  state: None
+  subtask_enabled: False
+  task_name: lettuce-tomato salad
+  tau: 0.01
+  time_emb: True
+  time_emb_actor: True
+  time_emb_alg: sinu
+  time_emb_dim: 4
+  total_epi: 40000
+  trace_len: 200
+  train_freq: 8
+  use_actor_ln: False
+  use_attention: True
+  use_popart: False
+  value_head: concat
+  vf_coef: 0.5
+  wandb: False
+  wandb_project: pass_marl
+===================
+2026-03-28 15:56:47.202343 CST | Variant:
+2026-03-28 15:56:47.202669 CST | {
+  "env_terminate_step": 200,
+  "n_env": 4,
+  "n_agent": 2,
+  "seed": 0,
+  "device": "cuda",
+  "total_epi": 40000,
+  "gamma": 0.99,
+  "a_lr": 0.0005,
+  "c_lr": 0.0005,
+  "c_train_iteration": 1,
+  "eps_start": 0.5,
+  "eps_end": 0.01,
+  "eps_stable_at": 5000,
+  "c_hys_start": 1.0,
+  "c_hys_end": 1.0,
+  "adv_hys_start": 1.0,
+  "adv_hys_end": 1.0,
+  "hys_stable_at": 4000,
+  "critic_hys": false,
+  "adv_hys": false,
+  "etrpy_w_start": 0.01,
+  "etrpy_w_end": 0.001,
+  "etrpy_w_stable_at": 20000,
+  "train_freq": 8,
+  "c_target_update_freq": 50,
+  "c_target_soft_update": true,
+  "n_train_repeat": 4,
+  "n_minibatch": 8,
+  "tau": 0.01,
+  "n_step_TD": 0,
+  "TD_lambda": 0.0,
+  "GAE_lambda": 0.95,
+  "a_mlp_layer_size": [
+    128,
+    64
+  ],
+  "a_rnn_layer_size": 64,
+  "c_mlp_layer_size": [
+    128,
+    64
+  ],
+  "c_rnn_layer_size": 64,
+  "grad_clip_value": null,
+  "grad_clip_norm": 10.0,
+  "obs_last_action": false,
+  "eval_policy": true,
+  "eval_freq": 200,
+  "eval_num_epi": 20,
+  "sample_epi": false,
+  "trace_len": 200,
+  "time_emb": true,
+  "time_emb_actor": true,
+  "clip_ratio": 0.1,
+  "parallel": true,
+  "share_encoder": true,
+  "use_attention": true,
+  "cc_n_head": 2,
+  "enc_n_head": 4,
+  "n_layer": 1,
+  "value_head": "concat",
+  "time_emb_alg": "sinu",
+  "time_emb_dim": 4,
+  "state": null,
+  "use_actor_ln": false,
+  "duplicate": false,
+  "max_checkpoint": 10,
+  "vf_coef": 0.5,
+  "use_popart": false,
+  "wandb": false,
+  "subtask_enabled": false,
+  "resume": false,
+  "wandb_project": "pass_marl",
+  "save_dir": "pass_ovcA7_2a_v3_nosubtask_s0",
+  "task_name": "lettuce-tomato salad"
+}
+scripts.logging_utils.py | setup_logger | log_dir: /root/autodl-tmp/acac/data/log/pass_ovcA7_2a_v3_nosubtask_s0/ovcA7_2a_v3_nosubtask/s0_260328_16:56:47
+scripts.logging_utils.py | setup_logger | snapshot_dir: /root/autodl-tmp/acac/data/snapshot/pass_ovcA7_2a_v3_nosubtask_s0/ovcA7_2a_v3_nosubtask/s0_260328_16:56:47
+scripts.logging_utils.py | setup_logger | snapshot_mode: gap_and_last
+scripts.logging_utils.py | setup_logger | snapshot_gap: 100
