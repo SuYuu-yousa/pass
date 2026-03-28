@@ -93,51 +93,52 @@ class SubtaskPlanner:
                            ) -> Dict[int, List[int]]:
         """Counter plan: split roles into fetcher(s) and processor(s).
 
-        Used for Map B/C where a central wall separates ingredients from
-        knives/plates/delivery. Items must be passed via go_to_counter.
-
-        LLM reasoning:
-        - Lower-half agent(s): fetch ingredients → pass via counter
-        - Upper-half agent(s): receive from counter → chop → plate → deliver
-        - With 3 agents: 1 fetcher, 2 processors (parallel chopping)
-        - With 2 agents: 1 fetcher, 1 processor (sequential)
+        Looks at env_state to determine which agents are in the lower half
+        (near ingredients → fetcher) vs upper half (near knives → processor).
+        This simulates LLM seeing agent positions and reasoning about roles.
         """
         plans = {}
 
-        if n_agent >= 3:
-            # Agent 1 = fetcher (lower half in default Map B layout)
-            fetcher_seq = []
+        # Determine which agents are in lower half (fetcher) vs upper half (processor)
+        # Map B/C: y=3 is the central wall, y<3 = upper, y>3 = lower
+        mid_y = 3
+        fetchers = []
+        processors = []
+
+        if env_state and 'agents' in env_state:
+            for aid, agent_info in enumerate(env_state['agents']):
+                if agent_info['y'] > mid_y:
+                    fetchers.append(aid)
+                else:
+                    processors.append(aid)
+        else:
+            # Fallback: default layout (agent 1 lower, 0/2 upper)
+            fetchers = [1]
+            processors = [0, 2] if n_agent >= 3 else [0]
+
+        # Ensure at least 1 fetcher and 1 processor
+        if not fetchers and processors:
+            fetchers.append(processors.pop())
+        if not processors and fetchers:
+            processors.append(fetchers.pop())
+
+        # Fetchers: get ingredients → pass via counter
+        for fid in fetchers:
+            seq = []
             for ing in self.ingredients:
-                fetcher_seq.append(INGREDIENT_ACTION[ing])
-                fetcher_seq.append(GO_TO_COUNTER)
-            plans[1] = fetcher_seq
+                seq.append(INGREDIENT_ACTION[ing])
+                seq.append(GO_TO_COUNTER)
+            plans[fid] = seq
 
-            # Agent 0 = primary processor (upper half, near knife 1)
-            proc0_seq = []
-            # Handle first 2 ingredients
-            for ing in self.ingredients[:2]:
-                proc0_seq.extend([GO_TO_COUNTER, KNIFE_ACTIONS[0], CHOP_ACTION])
-            proc0_seq.extend([PLATE_ACTIONS[0], DELIVER_ACTION])
-            plans[0] = proc0_seq
-
-            # Agent 2 = secondary processor (upper half, near knife 2)
-            proc2_seq = []
-            if len(self.ingredients) > 2:
-                proc2_seq.extend([GO_TO_COUNTER, KNIFE_ACTIONS[1], CHOP_ACTION])
-            proc2_seq.extend([PLATE_ACTIONS[1], DELIVER_ACTION])
-            plans[2] = proc2_seq
-
-        else:  # 2 agents
-            # Agent 1 = fetcher
-            plans[1] = []
-            for ing in self.ingredients:
-                plans[1].extend([INGREDIENT_ACTION[ing], GO_TO_COUNTER])
-
-            # Agent 0 = processor
-            plans[0] = []
-            for ing in self.ingredients:
-                plans[0].extend([GO_TO_COUNTER, KNIFE_ACTIONS[0], CHOP_ACTION])
-            plans[0].extend([PLATE_ACTIONS[0], DELIVER_ACTION])
+        # Processors: receive from counter → chop → plate → deliver
+        for i, pid in enumerate(processors):
+            seq = []
+            # Divide ingredients among processors
+            my_ings = self.ingredients[i::len(processors)]
+            for ing in my_ings:
+                seq.extend([GO_TO_COUNTER, KNIFE_ACTIONS[i % len(KNIFE_ACTIONS)], CHOP_ACTION])
+            seq.extend([PLATE_ACTIONS[i % len(PLATE_ACTIONS)], DELIVER_ACTION])
+            plans[pid] = seq
 
         return plans
 
