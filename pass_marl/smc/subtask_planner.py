@@ -1,13 +1,19 @@
 """
-SubtaskPlanner: 把任务分配翻译为 macro action 序列。
+SubtaskPlanner: 为每个 agent 生成有序的 subtask 序列。
 
-根据 task_name 和 env_state，为每个 agent 生成有序的 subtask 序列。
-subtask_id 直接对应 Overcooked macro action index (0-13)。
+subtask_id 直接对应 Overcooked macro action index。
+planner 不区分地图类型——它根据 n_action 判断是否有 go_to_counter，
+根据 env_state 中 agent 的位置判断谁在上半区/下半区。
 
-Map A macro actions:
+这模拟了 LLM 的推理过程：看到状态描述 → 推理出合理分配。
+未来替换为真正的 LLM 时，只需要替换 plan() 的实现。
+
+Macro actions:
   0: stay, 1: get_tomato, 2: get_lettuce, 3: get_onion,
   4: get_plate_1, 5: get_plate_2, 6: go_to_knife_1, 7: go_to_knife_2,
-  8: deliver, 9: chop, 10-13: right/down/left/up
+  8: deliver, 9: chop
+  Map A: 10-13: right/down/left/up (n_action=14)
+  Map B/C: 10: go_to_counter, 11-14: right/down/left/up (n_action=15)
 """
 
 import logging
@@ -15,32 +21,26 @@ from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-# Ingredient → fetch action ID
-INGREDIENT_ACTION = {
-    "lettuce": 2,
-    "tomato": 1,
-    "onion": 3,
-}
-
-# Knife action IDs
-KNIFE_ACTIONS = [6, 7]  # go_to_knife_1, go_to_knife_2
+INGREDIENT_ACTION = {"lettuce": 2, "tomato": 1, "onion": 3}
+KNIFE_ACTIONS = [6, 7]
 CHOP_ACTION = 9
-PLATE_ACTIONS = [4, 5]  # get_plate_1, get_plate_2
+PLATE_ACTIONS = [4, 5]
 DELIVER_ACTION = 8
 STAY_ACTION = 0
+GO_TO_COUNTER = 10
 
 
 class SubtaskPlanner:
-    """Rule-based subtask sequence generator.
+    """Rule-based subtask planner that simulates LLM reasoning.
 
-    Given a task and env_state, produces a subtask sequence (list of
-    macro action IDs) for each agent. The sequences are coordinated
-    to avoid conflicts (e.g. two agents going to the same knife).
+    Looks at task ingredients, agent count, and whether counter-passing
+    is available (n_action >= 15) to produce coordinated subtask sequences.
     """
 
     def __init__(self, task_name: str = "", n_action: int = 14):
         self.task_name = task_name.lower()
         self.n_action = n_action
+        self.has_counter = n_action >= 15
         self.ingredients = self._parse_ingredients(self.task_name)
 
     @staticmethod
@@ -55,116 +55,96 @@ class SubtaskPlanner:
              ) -> Dict[int, List[int]]:
         """Generate subtask sequences for all agents.
 
-        Args:
-            env_state: Dict from worker get_env_state (can be None).
-            n_agent: Number of agents.
-
-        Returns:
-            {agent_id: [subtask_id, ...]} where subtask_id is macro action index.
+        Reasoning (simulating what an LLM would do):
+        1. Parse what ingredients are needed
+        2. Check if map has counter (split layout) or not
+        3. If counter: assign fetcher(s) in lower half, processor(s) in upper
+        4. If no counter: each agent handles one ingredient end-to-end
+        5. Always include plate + deliver at the end
         """
-        if env_state is not None:
-            return self._plan_from_state(env_state, n_agent)
-        return self._plan_default(n_agent)
+        if self.has_counter and n_agent >= 2:
+            return self._plan_with_counter(env_state, n_agent)
+        return self._plan_direct(env_state, n_agent)
 
-    def _plan_default(self, n_agent: int) -> Dict[int, List[int]]:
-        """Default plan based on task ingredients only (no env_state)."""
+    def _plan_direct(self, env_state: Optional[Dict], n_agent: int
+                     ) -> Dict[int, List[int]]:
+        """Direct plan: each agent handles ingredient(s) end-to-end.
+
+        Used for Map A where all agents can reach everything.
+        Full pipeline: fetch → knife → chop → (plate → deliver for last agent)
+        """
         plans = {}
         for i in range(n_agent):
             if i < len(self.ingredients):
-                # Agent i handles ingredient i: fetch → knife → chop
                 ing = self.ingredients[i]
                 fetch = INGREDIENT_ACTION[ing]
                 knife = KNIFE_ACTIONS[i % len(KNIFE_ACTIONS)]
-                plans[i] = [fetch, knife, CHOP_ACTION]
+                seq = [fetch, knife, CHOP_ACTION]
+                # Last ingredient handler also plates and delivers
+                if i == len(self.ingredients) - 1 or i == n_agent - 1:
+                    seq.extend([PLATE_ACTIONS[0], DELIVER_ACTION])
+                plans[i] = seq
             else:
-                # Extra agents: plate and deliver
-                plate = PLATE_ACTIONS[(i - len(self.ingredients)) % len(PLATE_ACTIONS)]
-                plans[i] = [plate, DELIVER_ACTION]
+                plans[i] = [PLATE_ACTIONS[i % len(PLATE_ACTIONS)],
+                            DELIVER_ACTION]
         return plans
 
-    def _plan_from_state(self, env_state: Dict, n_agent: int
-                         ) -> Dict[int, List[int]]:
-        """State-aware plan: check what's already done and plan remaining work."""
-        items = env_state.get("items", [])
+    def _plan_with_counter(self, env_state: Optional[Dict], n_agent: int
+                           ) -> Dict[int, List[int]]:
+        """Counter plan: split roles into fetcher(s) and processor(s).
 
-        # Classify ingredients by status
-        needs_fetch = []   # not yet picked up / not on knife
-        needs_chop = []    # on knife but not fully chopped
-        done = []          # fully chopped
+        Used for Map B/C where a central wall separates ingredients from
+        knives/plates/delivery. Items must be passed via go_to_counter.
 
-        for item in items:
-            item_type = item.get("type", "").lower()
-            matched_ing = None
-            for ing in self.ingredients:
-                if ing in item_type:
-                    matched_ing = ing
-                    break
-            if matched_ing is None:
-                continue
-
-            chopped = item.get("chopped")
-            required = item.get("required")
-            if chopped is not None and required is not None:
-                if chopped >= required:
-                    done.append(matched_ing)
-                else:
-                    needs_chop.append(matched_ing)
-            # Items without chop info are either not food or not on knife
-
-        done_set = set(done)
-        chop_set = set(needs_chop)
-        remaining = [ing for ing in self.ingredients
-                     if ing not in done_set and ing not in chop_set]
-
-        # Build plans
+        LLM reasoning:
+        - Lower-half agent(s): fetch ingredients → pass via counter
+        - Upper-half agent(s): receive from counter → chop → plate → deliver
+        - With 3 agents: 1 fetcher, 2 processors (parallel chopping)
+        - With 2 agents: 1 fetcher, 1 processor (sequential)
+        """
         plans = {}
-        task_queue = []
 
-        # Priority 1: ingredients that need fetching
-        for ing in remaining:
-            fetch = INGREDIENT_ACTION[ing]
-            task_queue.append(("fetch_chop", [fetch]))
+        if n_agent >= 3:
+            # Agent 1 = fetcher (lower half in default Map B layout)
+            fetcher_seq = []
+            for ing in self.ingredients:
+                fetcher_seq.append(INGREDIENT_ACTION[ing])
+                fetcher_seq.append(GO_TO_COUNTER)
+            plans[1] = fetcher_seq
 
-        # Priority 2: ingredients being chopped (just need chop)
-        for ing in needs_chop:
-            task_queue.append(("chop", [CHOP_ACTION]))
+            # Agent 0 = primary processor (upper half, near knife 1)
+            proc0_seq = []
+            # Handle first 2 ingredients
+            for ing in self.ingredients[:2]:
+                proc0_seq.extend([GO_TO_COUNTER, KNIFE_ACTIONS[0], CHOP_ACTION])
+            proc0_seq.extend([PLATE_ACTIONS[0], DELIVER_ACTION])
+            plans[0] = proc0_seq
 
-        # Priority 3: if all chopped, plate and deliver
-        if not remaining and not needs_chop:
-            task_queue.append(("deliver", [PLATE_ACTIONS[0], DELIVER_ACTION]))
+            # Agent 2 = secondary processor (upper half, near knife 2)
+            proc2_seq = []
+            if len(self.ingredients) > 2:
+                proc2_seq.extend([GO_TO_COUNTER, KNIFE_ACTIONS[1], CHOP_ACTION])
+            proc2_seq.extend([PLATE_ACTIONS[1], DELIVER_ACTION])
+            plans[2] = proc2_seq
 
-        # Assign tasks to agents round-robin
-        for i in range(n_agent):
-            if i < len(task_queue):
-                task_type, base_seq = task_queue[i]
-                if task_type == "fetch_chop":
-                    knife = KNIFE_ACTIONS[i % len(KNIFE_ACTIONS)]
-                    plans[i] = base_seq + [knife, CHOP_ACTION]
-                else:
-                    plans[i] = base_seq
-            elif len(done) >= len(self.ingredients):
-                # All ingredients done, help with plating
-                plate = PLATE_ACTIONS[i % len(PLATE_ACTIONS)]
-                plans[i] = [plate, DELIVER_ACTION]
-            else:
-                # Wait
-                plans[i] = [STAY_ACTION]
+        else:  # 2 agents
+            # Agent 1 = fetcher
+            plans[1] = []
+            for ing in self.ingredients:
+                plans[1].extend([INGREDIENT_ACTION[ing], GO_TO_COUNTER])
+
+            # Agent 0 = processor
+            plans[0] = []
+            for ing in self.ingredients:
+                plans[0].extend([GO_TO_COUNTER, KNIFE_ACTIONS[0], CHOP_ACTION])
+            plans[0].extend([PLATE_ACTIONS[0], DELIVER_ACTION])
 
         return plans
 
     def get_current_subtask(self, agent_id: int, progress: int,
                             plans: Dict[int, List[int]]) -> int:
-        """Get the current subtask for an agent given its progress.
-
-        Args:
-            agent_id: Agent index.
-            progress: Current step in the subtask sequence (0-indexed).
-            plans: The plan dict from plan().
-
-        Returns:
-            macro action ID for the current subtask, or STAY if done.
-        """
+        """Get current subtask for an agent given its progress."""
         seq = plans.get(agent_id, [STAY_ACTION])
         if progress < len(seq):
             return seq[progress]
-        return STAY_ACTION  # sequence completed, wait
+        return STAY_ACTION

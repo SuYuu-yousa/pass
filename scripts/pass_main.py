@@ -22,7 +22,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', 'M3HF'))
 
 from pass_marl.algs.pass_acac import PASS_ACAC
 from pass_marl.misc.logging_utils import setup_logger
-from gym_macro_overcooked.overcooked_MA_V1 import Overcooked_MA_V1
+
+# Use ACAC's env version (supports rand_start), fall back to M3HF's
+try:
+    from acac.env.overcooked_env.overcooked_MA_V1 import Overcooked_MA_V1
+except ImportError:
+    from gym_macro_overcooked.overcooked_MA_V1 import Overcooked_MA_V1
 
 
 TASKLIST = [
@@ -101,8 +106,8 @@ def make_env(config):
         'task': TASKLIST[task_idx],
         'rewardList': rewardList,
         'debug': False,
+        'rand_start': config.pop('rand_start', False),
     }
-    config.pop('rand_start', None)  # not used by Overcooked_MA_V1 directly
     base_env = Overcooked_MA_V1(**env_params)
     env = OvercookedMacEnvWrapper(base_env)
     return env, env_params

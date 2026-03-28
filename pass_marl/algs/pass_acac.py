@@ -48,7 +48,7 @@ class PASS_ACAC(AgentCentricActorCritic):
                     'smc_periodic_steps', 'smc_strategy', 'lambda_llm_init',
                     'lambda_llm_min', 'lambda_llm_decay_steps',
                     'vs_replan_threshold', 'llm_api_base', 'llm_model_name',
-                    'llm_api_key', 'llm_temperature'):
+                    'llm_api_key', 'llm_temperature', 'n_action'):
             kwargs.pop(_k, None)
 
         # Store params needed for rebuilding components
