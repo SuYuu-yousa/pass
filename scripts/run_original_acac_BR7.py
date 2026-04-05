@@ -37,12 +37,17 @@ class OvercookedMacEnvWrapper:
     def get_avail_actions(self): return self.env.get_avail_actions()
 
 def main():
-    seed = 0; random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
+    import argparse
+    _p = argparse.ArgumentParser()
+    _p.add_argument('--seed', type=int, default=0)
+    _a, _ = _p.parse_known_args()
+    seed = _a.seed
+    random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
     env = OvercookedMacEnvWrapper(Overcooked_MA_V1(
         grid_dim=[7,7], map_type="B", n_agent=3, task=TASKLIST[6],
         rewardList={"subtask finished":10,"correct delivery":200,"wrong delivery":-5,"step penalty":-0.1},
         debug=False, rand_start=True))
-    save_dir = "original_acac_BR7"
+    save_dir = f"original_acac_BR7_s{seed}"
     os.makedirs(os.path.join(PROJECT_DIR,'data','performance',save_dir,'ckpt'), exist_ok=True)
     os.makedirs(os.path.join(PROJECT_DIR,'data','policy_nns',save_dir), exist_ok=True)
     setup_logger(exp_prefix=save_dir, variant={}, snapshot_mode='gap_and_last', snapshot_gap=100, env_name="ovcBR7", seed=seed)
