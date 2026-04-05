@@ -1,0 +1,41 @@
+{
+  "generation": 3,
+  "performance": 90.90516447337828,
+  "feedback_history": [
+    "Remember to focus on speed without sacrificing coordination. While it's important to chop vegetables quickly, ensuring that both agents are working on different tasks will maximize your overall efficiency. Keep practicing this balance, and you'll see significant improvements in your salad preparation."
+  ],
+  "feedback_quality_scores": [
+    0.6366666666666666,
+    0.6366666666666666,
+    0.6366666666666666
+  ],
+  "agents_data": {
+    "agent_0": {
+      "num_functions": 3,
+      "weights": [
+        0.4821428571428571,
+        0.26785714285714285,
+        0.25
+      ],
+      "learning_rates": []
+    },
+    "agent_1": {
+      "num_functions": 3,
+      "weights": [
+        0.4821428571428571,
+        0.26785714285714285,
+        0.25
+      ],
+      "learning_rates": []
+    },
+    "agent_2": {
+      "num_functions": 3,
+      "weights": [
+        0.4821428571428571,
+        0.26785714285714285,
+        0.25
+      ],
+      "learning_rates": []
+    }
+  }
+}

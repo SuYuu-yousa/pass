@@ -1,0 +1,38 @@
+{
+  "generation": 2,
+  "performance": 64.05075176825635,
+  "feedback_history": [
+    "Loved watching you play! Quick tip: if you have vegetables on the cutting board, make sure to chop them right away. Leaving them unchopped slows down your salad-making process. Keep those knives moving!"
+  ],
+  "feedback_quality_scores": [
+    0.5375,
+    0.5375,
+    0.5375
+  ],
+  "agents_data": {
+    "agent_0": {
+      "num_functions": 2,
+      "weights": [
+        0.6666666666666666,
+        0.3333333333333333
+      ],
+      "learning_rates": []
+    },
+    "agent_1": {
+      "num_functions": 2,
+      "weights": [
+        0.6666666666666666,
+        0.3333333333333333
+      ],
+      "learning_rates": []
+    },
+    "agent_2": {
+      "num_functions": 2,
+      "weights": [
+        0.6666666666666666,
+        0.3333333333333333
+      ],
+      "learning_rates": []
+    }
+  }
+}

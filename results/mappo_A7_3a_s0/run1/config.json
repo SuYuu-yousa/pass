@@ -1,0 +1,27 @@
+{
+  "map_type": "A",
+  "n_agent": 3,
+  "task": 6,
+  "step_penalty": -0.1,
+  "env_terminate_step": 200,
+  "device": "cuda",
+  "seed": 0,
+  "total_timesteps": 5000000,
+  "n_env": 8,
+  "n_steps": 256,
+  "n_epochs": 10,
+  "minibatch_size": 512,
+  "lr": 0.0003,
+  "gamma": 0.99,
+  "gae_lambda": 0.95,
+  "clip_param": 0.2,
+  "vf_coef": 0.5,
+  "ent_coef": 0.01,
+  "max_grad_norm": 0.5,
+  "hidden_sizes": [
+    256,
+    256
+  ],
+  "eval_freq": 50000,
+  "eval_episodes": 20
+}

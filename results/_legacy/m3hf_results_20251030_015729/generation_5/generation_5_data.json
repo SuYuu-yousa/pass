@@ -1,0 +1,47 @@
+{
+  "generation": 5,
+  "performance": 129.0754521034031,
+  "feedback_history": [
+    "Avoid unnecessary movement around the kitchen to save time. If the Green agent is stationed near the lettuce and tomatoes, they should focus on those ingredients. The Rose agent can handle the onions and mixing on the other side. This division will minimize collisions and streamline your workflow."
+  ],
+  "feedback_quality_scores": [
+    0.8400000000000001,
+    0.8400000000000001,
+    0.8400000000000001
+  ],
+  "agents_data": {
+    "agent_0": {
+      "num_functions": 5,
+      "weights": [
+        0.2563843658705696,
+        0.17584661582343591,
+        0.2026216149405846,
+        0.19848073669874328,
+        0.16666666666666669
+      ],
+      "learning_rates": []
+    },
+    "agent_1": {
+      "num_functions": 5,
+      "weights": [
+        0.2563843658705696,
+        0.17584661582343591,
+        0.2026216149405846,
+        0.19848073669874328,
+        0.16666666666666669
+      ],
+      "learning_rates": []
+    },
+    "agent_2": {
+      "num_functions": 5,
+      "weights": [
+        0.2563843658705696,
+        0.17584661582343591,
+        0.2026216149405846,
+        0.19848073669874328,
+        0.16666666666666669
+      ],
+      "learning_rates": []
+    }
+  }
+}

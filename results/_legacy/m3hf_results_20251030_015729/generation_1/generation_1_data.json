@@ -1,0 +1,35 @@
+{
+  "generation": 1,
+  "performance": 56.6802089403429,
+  "feedback_history": [
+    "Hey, I noticed that one of the agents isn't moving at all during the game. You might want to check if there's an issue with their controls or programming. Getting both agents active will really boost your salad production and make the game more fun!"
+  ],
+  "feedback_quality_scores": [
+    0.38749999999999996,
+    0.38749999999999996,
+    0.38749999999999996
+  ],
+  "agents_data": {
+    "agent_0": {
+      "num_functions": 1,
+      "weights": [
+        1.0
+      ],
+      "learning_rates": []
+    },
+    "agent_1": {
+      "num_functions": 1,
+      "weights": [
+        1.0
+      ],
+      "learning_rates": []
+    },
+    "agent_2": {
+      "num_functions": 1,
+      "weights": [
+        1.0
+      ],
+      "learning_rates": []
+    }
+  }
+}

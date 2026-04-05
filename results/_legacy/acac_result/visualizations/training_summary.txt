@@ -1,0 +1,17 @@
+==================================================
+训练统计摘要
+==================================================
+
+Total Episodes: 390800
+Total Timesteps: 20003729
+Total Time (hours): 15.61
+Final Train Return: 226.28
+Final Eval Return: 226.6
+Final Train DiscReturn: 163.78
+Final Eval DiscReturn: 167.0
+Final Critic Loss: 0.0195
+Final Epsilon: 0.05
+Average Episode Length (Train): 36.23
+Average Episode Length (Eval): 34.0
+
+==================================================

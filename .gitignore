@@ -7,7 +7,9 @@ build/
 .eggs/
 *.so
 data/
-results/
+
+# results: track logs/csv, exclude large model files
+results/**/ckpt/
 *.tar
 *.pt
 *.pth
